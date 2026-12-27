@@ -1,5 +1,6 @@
 """Turns a time range into a vertical clip: 9:16 layout, bouncy word captions, hook title, cover."""
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -21,6 +22,10 @@ STYLES = {
              "strong": "00D7FF", "outline": 7, "pop": 114, "upper": True, "per": 2},
     "clean": {"label": "Clean", "font": "Poppins ExtraBold", "size": 100, "base": "FFFFFF", "active": "6BD7FF",
               "strong": "FFFFFF", "outline": 5, "pop": 106, "upper": False, "per": 4},
+    "hormozi": {"label": "Hormozi", "font": "Archivo Black", "size": 138, "base": "FFFFFF", "active": "00EEFF",
+                "strong": "00FF66", "outline": 8, "pop": 116, "upper": True, "per": 2},
+    "neon": {"label": "Neon", "font": "Poppins ExtraBold", "size": 128, "base": "E0E0E0", "active": "39FF14",
+             "strong": "FF007F", "outline": 6, "pop": 110, "upper": True, "per": 3},
 }
 HOOK = {"font": "Poppins ExtraBold", "size": 96, "ink": "14100E", "box": "FFFFFF", "pad_x": 36, "pad_y": 22, "radius": 26,
         "max_w": 900}
@@ -731,7 +736,7 @@ def _pip_box(facecam):
 
 # The sound takes the same step as the picture (see _filter): after a seek both streams can still carry a
 # timestamp from the file, and moving only one of them would open a gap between sound and picture.
-AUDIO = "asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
+AUDIO = "asetpts=PTS-STARTPTS,dynaudnorm=f=150:g=15" if os.environ.get("PEAKCUT_FAST_FILTERS") == "1" else "asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
 
 
 def _filter(layout, fg_h, facecam=None, fill=None):
@@ -769,7 +774,7 @@ def _filter(layout, fg_h, facecam=None, fill=None):
                 f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}[fg];"
                 f"[bg][fg]overlay=0:(H-h)/2,setsar=1[v0];")
     return (f"{head},split=2[a][b];"
-            f"[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,"
+            f"[a]scale={'135:240:force_original_aspect_ratio=increase,crop=135:240,boxblur=4:1' if os.environ.get('PEAKCUT_FAST_FILTERS') == '1' else '270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2'},"
             f"scale={W}:{H},eq=brightness=-0.14:saturation=1.15[bg];"
             f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}[fg];"
             f"[bg][fg]overlay=0:(H-h)/2,setsar=1[v0];")
@@ -906,7 +911,8 @@ def _logo(logo, n):
 
 
 _qsv_ok = None
-RENDER_SECONDS = 600      # one clip's video encode; far beyond normal, so a frozen encoder is stopped, not waited on
+_hw_enc = None
+RENDER_SECONDS = int(os.environ.get("PEAKCUT_RENDER_SECONDS", "300"))      # one clip's video encode; far beyond normal, so a frozen encoder is stopped, not waited on
 
 
 def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, src_w: int, src_h: int, extras: dict = None) -> dict:
@@ -928,6 +934,8 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
         crop = f"crop={gw}:{gh}:{gx}:{gy},"
     seen_w, seen_h = (gw, gh) if gs else (src_w, src_h)
     want, podcast = look["layout"], None
+    if want in ("podcast", "track") and os.environ.get("PEAKCUT_FAST_LAYOUT") == "1":
+        want = "blur" if want == "podcast" else "crop"
     if want == "podcast":                 # who is on screen, shot by shot (studio/split.py)
         try:
             podcast = split.plan(src, start, end, seen_w, seen_h, crop)
@@ -989,7 +997,7 @@ def cut_clip(full: Path, out_dir: Path, name: str, a: float, b: float, meta=None
     work = Path(tempfile.mkdtemp(prefix="pk"))
     try:
         cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, a):.3f}", "-i", str(full), "-t", f"{b - a:.3f}",
-               "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-crf", "21", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+               "-map", "0:v:0", "-map", "0:a:0?", *(_hw_enc[1][1:] if _hw_enc else ["-c:v", "libx264", "-crf", "23" if os.environ.get("PEAKCUT_FAST_CPU") == "1" else "21", "-preset", "ultrafast" if os.environ.get("PEAKCUT_FAST_CPU") == "1" else "veryfast"]), "-pix_fmt", _hw_enc[1][0] if _hw_enc else "yuv420p",
                "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
         for k, v in (meta or {}).items():
             if v:
@@ -1089,7 +1097,7 @@ def _pieces(work, src, name, start, dur, more, fc_of, k, meta):
 
 def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layout, fg_h, ass: str, look, cam, crop, face,
                info, extras, meta, picture="") -> dict:
-    global _qsv_ok
+    global _qsv_ok, _hw_enc
     (work / f"{name}.ass").write_text(ass, encoding="utf-8")
     (work / "f").mkdir()
     for f in config.FONTS_DIR.glob("*.ttf"):
@@ -1132,16 +1140,24 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
         if v:
             base += ["-metadata", f"{k}={v}"]
     base += ["-movflags", "+faststart", "-pix_fmt"]
-    encoders = []
-    if _qsv_ok is not False:
-        encoders.append(("qsv", ["nv12", "-c:v", "h264_qsv", "-global_quality", "23", "-preset", "fast"]))
-    encoders.append(("x264", ["yuv420p", "-c:v", "libx264", "-crf", "21", "-preset", "veryfast"]))
+    if _hw_enc is not None:
+        encoders = [_hw_enc]
+    else:
+        encoders = []
+        if os.environ.get("PEAKCUT_DISABLE_NVENC") != "1":
+            encoders.append(("nvenc", ["yuv420p", "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"]))
+            encoders.append(("nvenc-fast", ["yuv420p", "-c:v", "h264_nvenc", "-preset", "fast", "-cq", "23"]))
+        if _qsv_ok is not False:
+            encoders.append(("qsv", ["nv12", "-c:v", "h264_qsv", "-global_quality", "23", "-preset", "fast"]))
+        _pr = "ultrafast" if os.environ.get("PEAKCUT_FAST_CPU") == "1" else "veryfast"
+        _cr = "23" if _pr == "ultrafast" else "21"
+        encoders.append(("x264", ["yuv420p", "-c:v", "libx264", "-crf", _cr, "-preset", _pr]))
     err, ok = None, False
     head = f"fps={config.OUT_FPS},"
     # In pieces only with the encoder every piece can share (the hardware one is tried once first), a graph of the
     # usual shape, no moving picture, and a clip long enough to be worth it.
     moving = bool(logo) and Path(str(logo.get("path", ""))).suffix.lower() in (".gif", ".webm", ".mov")
-    k = 1 if (picture or moving or _qsv_ok is not False or end - start < 8 or fc.count(head) != 1 or fc.count(caps) != 1) \
+    k = 1 if (picture or moving or _hw_enc is None or _hw_enc[0] != "x264" or end - start < 8 or fc.count(head) != 1 or fc.count(caps) != 1) \
         else spare_pieces()
     if k > 1:
         def fc_of(off, n0, n1):      # this piece's graph: the clip's frames n0..n1 only, the captions and emoji on the clip's clock
@@ -1167,9 +1183,13 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
             with _pieces_lock:
                 _pieces_out -= k
     for label, enc in ([] if ok else encoders):
+        _t_enc = time.time()
+        print(f"[PeakCut] Encoding {name} ({end - start:.1f}s) with {label}...", flush=True)
         p = subprocess.run(base + enc + [f"{name}.mp4"], cwd=work, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=RENDER_SECONDS)
         if p.returncode == 0:
+            print(f"[PeakCut] Done {name} with {label} in {time.time() - _t_enc:.1f}s", flush=True)
+            _hw_enc = (label, enc)
             if label == "qsv":
                 _qsv_ok = True
             ok = True

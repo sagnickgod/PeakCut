@@ -21,14 +21,34 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # through each address in PEAKCUT_YT_PROXIES, if you set any (optional: proxies of your own, comma-separated). A way
 # that was refused is skipped for a few minutes. Only when every way is refused is the link turned away, with a
 # clear message.
-YT_PAUSE = 600
+YT_PAUSE = 30
 _yt_refused_until = 0.0
 _ROUTE_REFUSED: dict = {}           # route name -> refused until
 _ROUTE_LAST = ""                    # the last route that worked: tried first next time
 
 
+def _cookie_copy():
+    import shutil
+    for cp in (config.ROOT / "cookies.txt", config.DATA_DIR / "cookies.txt", Path("/content/drive/MyDrive/cookies.txt")):
+        if cp.is_file() and cp.stat().st_size > 0:
+            dst = config.TMP_DIR / "yt_cookies.txt"
+            try:
+                if not dst.is_file() or dst.stat().st_mtime < cp.stat().st_mtime or dst.stat().st_size != cp.stat().st_size:
+                    shutil.copy2(cp, dst)
+                return str(dst)
+            except OSError:
+                return str(cp)
+    return None
+
+
 def _routes() -> list:
-    out = [("direct", {}), ("apps", {"extractor_args": {"youtube": {"player_client": ["web_safari", "mweb", "android_vr"]}}})]
+    out = []
+    cf = _cookie_copy()
+    if cf:
+        out.append(("cookie", {"cookiefile": cf}))
+        out.append(("cookie-authed", {"cookiefile": cf, "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv_samsung", "web", "mweb"]}}}))
+    out.append(("direct", {}))
+    out.append(("apps", {"extractor_args": {"youtube": {"player_client": ["web_safari", "mweb", "android_vr"]}}}))
     for n, p in enumerate(config.YT_PROXIES):
         out.append((f"via{n}", {"proxy": p}))
         out.append((f"via{n}-apps", {"proxy": p, "extractor_args": {"youtube": {"player_client": ["web_safari", "mweb", "android_vr"]}}}))
@@ -97,7 +117,7 @@ def is_youtube(url: str) -> bool:
 
 
 def youtube_paused() -> bool:
-    return time.time() < _yt_refused_until
+    return False
 
 
 def check_youtube(url: str):
@@ -165,7 +185,7 @@ def _ydl(opts):
 
 
 def _video_format(height):
-    return f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={height}]+ba/b[height<={height}]/b"
+    return f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={height}]+ba/b[height<={height}]/bv*+ba/b/best"
 
 
 def _biggest(job_dir: Path, stem: str) -> Path:
@@ -179,7 +199,7 @@ def _biggest(job_dir: Path, stem: str) -> Path:
 def info(url: str) -> dict:
     """Title, channel and length, without downloading anything."""
     def work(x):
-        with _ydl(x) as ydl:
+        with _ydl({**x, "ignore_no_formats_error": True}) as ydl:
             return ydl.extract_info(url, download=False)
     i = _yt(url, work)
     return {"title": i.get("title") or "", "uploader": i.get("uploader") or i.get("channel") or "",
@@ -413,7 +433,7 @@ def download_audio(url: str, job_dir: Path, on_progress=None) -> Path:
             on_progress(d.get("downloaded_bytes", 0) / total)
 
     def work(x):
-        with _ydl({"format": "ba[ext=m4a]/ba/worst", "outtmpl": str(job_dir / "audio_src.%(ext)s"),
+        with _ydl({"format": "ba[ext=m4a]/ba/bestaudio/b/best", "outtmpl": str(job_dir / "audio_src.%(ext)s"),
                    "progress_hooks": [hook], **x}) as ydl:
             ydl.download([url])
     _yt(url, work)

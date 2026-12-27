@@ -5,6 +5,7 @@
 secrets/
 *.pem
 *.key
+cookies.txt
 *service-account*.json
 *client_secret*.json
 data/

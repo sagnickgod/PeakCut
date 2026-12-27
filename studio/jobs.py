@@ -1123,8 +1123,9 @@ def _render_one(job, clip, words):
             raw = [w for w in words if clip["start"] - 1 <= w["s"] <= clip["end"] + 1]
             try:
                 usage.set_context(job.get("creator"), job.get("title") or "")
-                raw = brain.english_captions(raw, job.get("lang") or "", job.get("title") or "",
-                                             youtube_english=lambda: _english_part(job, clip))
+                if not (os.environ.get("PEAKCUT_FAST_FILTERS") == "1" and str(job.get("lang") or "en").lower().startswith("en")):
+                    raw = brain.english_captions(raw, job.get("lang") or "", job.get("title") or "",
+                                                 youtube_english=lambda: _english_part(job, clip))
                 try:                       # then read as one passage and proofread, each word on its own moment
                     talk = " ".join(w["w"] for w in words if clip["start"] - 150 <= w["s"] < clip["start"])
                     raw = brain.fix_heard(raw, talk, job.get("title") or "", job.get("lang") or "")
@@ -1215,12 +1216,23 @@ def _render_one(job, clip, words):
                                   clip["end"] - clip["full"]["at"], {"title": clip.get("title") or "", "description": clip.get("description") or ""})
             out["layout"] = got.get("layout")
         else:
+            print(f"[PeakCut] Starting render_clip {clip['id']} ({clip['end']-clip['start']:.1f}s, layout={clip.get('layout')})", flush=True)
             out = render.render_clip(src, d / "clips", clip["id"], local, near, job["width"], job["height"], extras=extras)
             if clip.get("full"):           # an older wider drawing no longer matches: gone
                 (d / "clips" / clip.pop("full")["file"]).unlink(missing_ok=True)
         clip.update(out, status="done", version=clip.get("version", 0) + 1, error=None)
         post = {k: clip[k] for k in ("title", "description", "hashtags", "hook", "start", "end", "score")}
         (d / "clips" / f"{clip['id']}.json").write_text(json.dumps(post, indent=1), encoding="utf-8")
+        gdrive_folder = Path("/content/drive/MyDrive/PeakCut_Clips")
+        if gdrive_folder.is_dir():
+            try:
+                import shutil
+                safe_title = "".join(c for c in (job.get("title") or "clip") if c.isalnum() or c in " _-")[:30].strip() or "clip"
+                clip_mp4 = d / "clips" / f"{clip['id']}.mp4"
+                if clip_mp4.is_file():
+                    shutil.copy2(clip_mp4, gdrive_folder / f"{safe_title}_{clip['id']}.mp4")
+            except Exception as copy_err:
+                creators.log(job["creator"], f"Drive copy failed for {clip['id']}: {safe.friendly(copy_err, 120)}")
         if clip["version"] == 1:
             clip.setdefault("made_at", time.time())
             creators.log(job["creator"], f"Clip ready (score {clip['score']}): {clip['title'] or clip['hook']}")
@@ -1756,7 +1768,7 @@ def _run_job(job):
         # at that quality, never the whole video
         pieces = span > LONG_VIDEO or meta["duration"] <= 0 or int(o["quality"]) > 1080
         if not pieces:  # shorter video: fetch all of it in the background while the audio is worked on
-            video = fetch.submit(media.download, src["url"], d, int(o["quality"]))
+            video = fetch.submit(media.download, src["url"], d, min(int(os.environ.get("PEAKCUT_MAX_DL_HEIGHT") or 1080), int(o["quality"])))
         seen = [-1.0]
 
         def got(p):                       # the bar moves in whole percents: no need to save the file a hundred times a second
@@ -1833,7 +1845,7 @@ def _run_job(job):
 
     cpus = os.cpu_count() or 4
     # clips are made side by side: most of a clip's time is waiting (its piece downloading, the AI listening), not CPU.
-    renders = ThreadPoolExecutor(max(2, min(6, cpus // 3)))
+    renders = ThreadPoolExecutor(int(os.environ.get("PEAKCUT_RENDER_WORKERS") or (1 if cpus <= 4 else max(2, min(6, cpus // 3)))))
     futures = []
     step = BLOCK * 16000 if span > PROGRESSIVE_FROM else hi - lo
     blocks = [(x, min(hi, x + step)) for x in range(lo, hi, step)] or [(lo, hi)]
@@ -1882,7 +1894,7 @@ def _run_job(job):
         save(job)
     # The transcript of the next part is written while the AI is still reading this one (the AI is a wait on the
     # network, the transcript is work on this machine), so neither waits for the other.
-    ahead = ThreadPoolExecutor(2, thread_name_prefix="ahead")
+    ahead = ThreadPoolExecutor(1 if cpus <= 4 else 2, thread_name_prefix="ahead")
     heard, now_on = {}, [done_blocks]
 
     def hear(i):

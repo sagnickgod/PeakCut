@@ -180,16 +180,31 @@ def _new(lang: str = fetch_model.DEFAULT):
     # someone asks for them; here we only wait for a download already running.
     fetch_model.ensure(lang, start=lang == fetch_model.DEFAULT)
     d = fetch_model.folder(lang)
-    return sherpa_onnx.OfflineRecognizer.from_transducer(
-        **_model_files(d),
-        tokens=str(d / "tokens.txt"),
-        num_threads=THREADS,
-        sample_rate=16000,
-        feature_dim=80,
-        decoding_method="greedy_search",
-        model_type="nemo_transducer",
-        provider=PROVIDER,
-    )
+    try:
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
+            **_model_files(d),
+            tokens=str(d / "tokens.txt"),
+            num_threads=THREADS,
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            model_type="nemo_transducer",
+            provider=PROVIDER,
+        )
+    except Exception as _e:
+        if PROVIDER == "cpu":
+            raise
+        print(f"[PeakCut] ASR provider {PROVIDER!r} failed ({_e}); falling back to cpu", flush=True)
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
+            **_model_files(d),
+            tokens=str(d / "tokens.txt"),
+            num_threads=THREADS,
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            model_type="nemo_transducer",
+            provider="cpu",
+        )
 
 
 def _take(lang: str = fetch_model.DEFAULT, wait: bool = True):

@@ -19,6 +19,7 @@ from urllib.parse import quote, urlparse
 import sqlalchemy as sa
 import uvicorn
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
@@ -301,6 +302,14 @@ class HeadAsGet:
 
 
 app.add_middleware(HeadAsGet)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[config.PUBLIC_URL] if config.PUBLIC_URL else [],
+    allow_origin_regex=r"^https?://([a-zA-Z0-9-]+\.(pages\.dev|trycloudflare\.com|app\.github\.dev)|localhost(:\d+)?|127\.0\.0\.1(:\d+)?)$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # Cloudflare's published address ranges (cloudflare.com/ips). PEAKCUT_CDN_RANGES replaces them if they ever change.
@@ -384,7 +393,8 @@ def _from_here(req, must_say=False) -> bool:
     origin = (req.headers.get("origin") or "").rstrip("/").lower()
     if not origin:
         return not must_say
-    return urlparse(origin).netloc == (req.headers.get("host") or "").lower() or origin == config.PUBLIC_URL.lower()
+    oh = urlparse(origin).netloc.lower()
+    return oh == (req.headers.get("host") or "").lower() or origin == config.PUBLIC_URL.lower() or oh.endswith((".pages.dev", ".trycloudflare.com", ".app.github.dev"))
 
 
 def _own_address(host: str) -> bool:
@@ -393,7 +403,7 @@ def _own_address(host: str) -> bool:
     import ipaddress
     name = host.strip().lower()
     name = name[1:name.index("]")] if name.startswith("[") and "]" in name else name.rsplit(":", 1)[0] if ":" in name else name
-    if name in ("localhost", urlparse(config.PUBLIC_URL).hostname or "") or name.endswith(".localhost"):
+    if name in ("localhost", urlparse(config.PUBLIC_URL).hostname or "") or name.endswith((".localhost", ".trycloudflare.com", ".pages.dev", ".app.github.dev")):
         return True
     try:
         ipaddress.ip_address(name)
@@ -950,8 +960,11 @@ def link_preview(request: Request, url: str = ""):
         raise HTTPException(422, str(e))
     except HTTPException:
         raise
-    except Exception:
-        raise HTTPException(422, "Couldn't open that video. Check the link is public and complete.")
+    except Exception as e:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e or "")).strip()
+        if "not a bot" in msg.lower() or "sign in to confirm" in msg.lower():
+            raise HTTPException(422, "YouTube asked to verify you are not a bot. Add fresh cookies.txt to the PeakCut root (or MyDrive/cookies.txt on Colab) and retry.")
+        raise HTTPException(422, f"Couldn't open that video: {msg[:240]}")
 
 
 @app.get("/api/preview/frames")
